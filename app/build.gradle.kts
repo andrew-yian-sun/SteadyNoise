@@ -10,6 +10,8 @@ android {
     defaultConfig {
         applicationId = "com.steady.noise"
         minSdk = 26
+        // From 37, Android silences media started by an alarm in the background, which would break
+        // the schedule and Lamplighter's bedtime. Test both with the screen off before raising this.
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
@@ -49,5 +51,6 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.foundation)
     implementation(libs.androidx.datastore.preferences)
+    testImplementation(libs.junit)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

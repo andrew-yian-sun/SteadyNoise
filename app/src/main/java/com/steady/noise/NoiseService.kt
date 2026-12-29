@@ -17,8 +17,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.time.ZonedDateTime
+import java.util.Date
 
 class NoiseService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -30,6 +34,7 @@ class NoiseService : Service() {
         super.onCreate()
         createChannel()
         player = NoisePlayer(this)
+        running = this
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -37,6 +42,7 @@ class NoiseService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> stopPlayback()
+            ACTION_START_SAVED -> startSaved(intent.getLongExtra(EXTRA_END_WALL, 0L))
             ACTION_START -> {
                 val type = intent.getStringExtra(EXTRA_TYPE)
                     ?.let { runCatching { NoiseType.valueOf(it) }.getOrNull() }
@@ -58,6 +64,7 @@ class NoiseService : Service() {
     }
 
     override fun onDestroy() {
+        running = null
         session += 1
         ticker?.cancel()
         if (::player.isInitialized) {
@@ -66,6 +73,41 @@ class NoiseService : Service() {
         PlaybackState.snapshot.value = PlaybackSnapshot(playing = false)
         scope.cancel()
         super.onDestroy()
+    }
+
+    /** Starts with the saved sound settings, until [endWall] (clock time) or the saved stop setting. */
+    private fun startSaved(endWall: Long) {
+        val prefs = runBlocking { settingsDataStore.data.first() }
+        PlaybackState.tone = prefs[UserPrefs.tone] ?: UserPrefs.DEFAULT_TONE
+        PlaybackState.fadeSeconds = prefs[UserPrefs.fadeSeconds] ?: UserPrefs.DEFAULT_FADE_SECONDS
+        val type = NoiseType.entries.find { it.name == prefs[UserPrefs.noiseType] } ?: NoiseType.WHITE
+        val now = System.currentTimeMillis()
+        val until = when {
+            endWall - now in 1..MAX_DURATION_MS -> endWall
+            prefs[UserPrefs.stopMode] == StopMode.UNTIL.name -> {
+                val minute = (prefs[UserPrefs.untilHour] ?: 7) * 60 + (prefs[UserPrefs.untilMinute] ?: 0)
+                nextClockTime(minute, ZonedDateTime.now()).toInstant().toEpochMilli()
+            }
+            else -> null
+        }
+        if (until != null) {
+            startPlayback(type, SystemClock.elapsedRealtime() + until - now, untilLabel(until))
+        } else {
+            val minutes = (prefs[UserPrefs.durationMinutes] ?: DEFAULT_MINUTES).coerceIn(1, MAX_MINUTES)
+            startPlayback(type, SystemClock.elapsedRealtime() + minutes * 60_000L, "")
+        }
+    }
+
+    private fun untilLabel(wall: Long) = "Until " + android.text.format.DateFormat.getTimeFormat(this).format(Date(wall))
+
+    /** Moves the stop time without interrupting the sound. */
+    fun changeEnd(endWall: Long) {
+        val left = endWall - System.currentTimeMillis()
+        val current = PlaybackState.snapshot.value
+        if (!current.playing || left !in 1..MAX_DURATION_MS) return
+        player.endElapsedRealtime = SystemClock.elapsedRealtime() + left
+        PlaybackState.snapshot.value =
+            current.copy(endElapsedRealtime = player.endElapsedRealtime, detail = untilLabel(endWall))
     }
 
     private fun startPlayback(type: NoiseType, end: Long, detail: String) {
@@ -94,10 +136,11 @@ class NoiseService : Service() {
         ticker?.cancel()
         ticker = scope.launch {
             while (isActive && id == session) {
-                val remaining = end - SystemClock.elapsedRealtime()
+                val state = PlaybackState.snapshot.value
+                val remaining = state.endElapsedRealtime - SystemClock.elapsedRealtime()
                 if (remaining <= 0L) break
                 getSystemService(NotificationManager::class.java)
-                    .notify(NOTIFICATION_ID, buildNotification(type, remaining, detail))
+                    .notify(NOTIFICATION_ID, buildNotification(type, remaining, state.detail))
                 delay(1_000)
             }
         }
@@ -172,6 +215,9 @@ class NoiseService : Service() {
     companion object {
         const val ACTION_START = "com.steady.noise.START"
         const val ACTION_STOP = "com.steady.noise.STOP"
+        const val ACTION_START_SAVED = "com.steady.noise.START_SAVED"
+        const val ACTION_SET_END = "com.steady.noise.SET_END"
+        const val EXTRA_END_WALL = "end_wall"
         const val EXTRA_TYPE = "type"
         const val EXTRA_MINUTES = "minutes"
         const val EXTRA_END_ELAPSED = "end_elapsed"
@@ -181,6 +227,10 @@ class NoiseService : Service() {
         private const val MAX_DURATION_MS = 24 * 60 * 60 * 1000L
         private const val NOTIFICATION_ID = 1
         private const val CHANNEL_ID = "playback"
+
+        /** The service while it exists. Main thread only. */
+        var running: NoiseService? = null
+            private set
     }
 }
 

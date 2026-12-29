@@ -11,6 +11,7 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import com.steady.noise.NoiseType
+import com.steady.noise.PlaybackState
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 
@@ -35,14 +36,19 @@ class NoisePlayer(
     @Volatile
     private var track: AudioTrack? = null
 
-    fun start(type: NoiseType, endElapsedRealtime: Long, onFinished: () -> Unit) {
+    /** When to stop, on the [SystemClock.elapsedRealtime] clock. Can be moved while playing. */
+    @Volatile
+    var endElapsedRealtime = 0L
+
+    fun start(type: NoiseType, end: Long, onFinished: () -> Unit) {
         stop()
+        endElapsedRealtime = end
         val session = Session(onFinished)
         active = session
         Thread({
             try {
                 if (!session.stop.get()) {
-                    play(session, type, endElapsedRealtime)
+                    play(session, type)
                 }
             } finally {
                 if (active === session) {
@@ -63,9 +69,10 @@ class NoisePlayer(
         }
     }
 
-    private fun play(session: Session, type: NoiseType, endElapsedRealtime: Long) {
+    private fun play(session: Session, type: NoiseType) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-        val sampleRate = 48_000
+        val sampleRate = SAMPLE_RATE
+        val startedAt = SystemClock.elapsedRealtime()
         val channel = AudioFormat.CHANNEL_OUT_MONO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBuffer = AudioTrack.getMinBufferSize(sampleRate, channel, encoding)
@@ -91,7 +98,10 @@ class NoisePlayer(
             val generator = NoiseGenerator()
             val pcm = ShortArray(sampleRate / 20)
             while (!session.stop.get() && SystemClock.elapsedRealtime() < endElapsedRealtime) {
-                generator.fill(pcm, type)
+                // A fade longer than the whole session would start out half silent, so cap it.
+                val fadeMs = minOf(PlaybackState.fadeSeconds * 1000L, endElapsedRealtime - startedAt)
+                val left = endElapsedRealtime - SystemClock.elapsedRealtime()
+                generator.fill(pcm, type, PlaybackState.tone, fadeGain(left, fadeMs))
                 var offset = 0
                 while (offset < pcm.size && !session.stop.get()) {
                     val wrote = audioTrack.write(pcm, offset, pcm.size - offset)

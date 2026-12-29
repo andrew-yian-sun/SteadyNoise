@@ -1,9 +1,12 @@
 package com.steady.noise.ui
 
 import android.Manifest
+import android.app.StatusBarManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.SystemClock
 import android.text.format.DateFormat
@@ -18,11 +21,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Surface
 import androidx.compose.material3.FilterChip
@@ -53,22 +61,24 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.core.content.ContextCompat
 import androidx.datastore.preferences.core.edit
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.steady.noise.NoiseSchedule
 import com.steady.noise.NoiseService
+import com.steady.noise.NoiseTileService
 import com.steady.noise.NoiseType
+import com.steady.noise.R
 import com.steady.noise.PlaybackState
+import com.steady.noise.ScheduleAlarm
+import com.steady.noise.StopMode
 import com.steady.noise.UserPrefs
 import com.steady.noise.formatRemaining
 import com.steady.noise.settingsDataStore
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import java.time.DayOfWeek
 import java.util.Calendar
+import kotlin.math.roundToInt
 
 private val presetMinutes = listOf(15, 30, 60, 90)
-
-private enum class StopMode {
-    DURATION,
-    UNTIL,
-}
 
 @Composable
 fun NoiseScreen() {
@@ -79,6 +89,9 @@ fun NoiseScreen() {
     var minutesText by remember { mutableStateOf(NoiseService.DEFAULT_MINUTES.toString()) }
     var untilHour by remember { mutableStateOf(7) }
     var untilMinute by remember { mutableStateOf(0) }
+    var tone by remember { mutableStateOf(UserPrefs.DEFAULT_TONE) }
+    var fadeSeconds by remember { mutableStateOf(UserPrefs.DEFAULT_FADE_SECONDS) }
+    var schedule by remember { mutableStateOf(NoiseSchedule()) }
     var showTimePicker by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
@@ -95,6 +108,9 @@ fun NoiseScreen() {
         minutesText = (prefs[UserPrefs.durationMinutes] ?: NoiseService.DEFAULT_MINUTES).toString()
         untilHour = (prefs[UserPrefs.untilHour] ?: 7).coerceIn(0, 23)
         untilMinute = (prefs[UserPrefs.untilMinute] ?: 0).coerceIn(0, 59)
+        tone = (prefs[UserPrefs.tone] ?: UserPrefs.DEFAULT_TONE).coerceIn(0, 100)
+        fadeSeconds = (prefs[UserPrefs.fadeSeconds] ?: UserPrefs.DEFAULT_FADE_SECONDS).coerceIn(0, UserPrefs.MAX_FADE_SECONDS)
+        schedule = NoiseSchedule.from(prefs)
         loaded = true
     }
 
@@ -110,6 +126,28 @@ fun NoiseScreen() {
                 prefs[UserPrefs.durationMinutes] = minutes
             }
         }
+    }
+
+    LaunchedEffect(tone, fadeSeconds, loaded) {
+        if (!loaded) return@LaunchedEffect
+        PlaybackState.tone = tone
+        PlaybackState.fadeSeconds = fadeSeconds
+        delay(300) // Save once the slider settles, not at every step.
+        context.settingsDataStore.edit { prefs ->
+            prefs[UserPrefs.tone] = tone
+            prefs[UserPrefs.fadeSeconds] = fadeSeconds
+        }
+    }
+
+    LaunchedEffect(schedule, loaded) {
+        if (!loaded) return@LaunchedEffect
+        context.settingsDataStore.edit { prefs ->
+            prefs[UserPrefs.scheduleOn] = schedule.on
+            prefs[UserPrefs.scheduleStart] = schedule.start
+            prefs[UserPrefs.scheduleEnd] = schedule.end
+            prefs[UserPrefs.scheduleDays] = schedule.days.sorted().joinToString("")
+        }
+        ScheduleAlarm.arm(context, schedule)
     }
 
     LaunchedEffect(playback.playing, playback.endElapsedRealtime) {
@@ -169,7 +207,8 @@ fun NoiseScreen() {
     }
 
     if (showTimePicker) {
-        UntilTimeDialog(
+        TimeDialog(
+            title = "Stop at",
             initialHour = untilHour,
             initialMinute = untilMinute,
             is24Hour = is24Hour,
@@ -182,13 +221,28 @@ fun NoiseScreen() {
         )
     }
 
-    Scaffold { innerPadding ->
+    Scaffold(
+        bottomBar = {
+            Button(
+                onClick = { if (playback.playing) stopPlayback(context) else onPlay() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 24.dp, vertical = 12.dp)
+                    .height(56.dp),
+                enabled = playback.playing || canPlay,
+            ) {
+                Text(if (playback.playing) "Stop" else "Play")
+            }
+        },
+    ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 24.dp)
-                .imePadding(),
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             Spacer(Modifier.height(12.dp))
@@ -260,18 +314,102 @@ fun NoiseScreen() {
                 }
             }
 
-            Spacer(Modifier.weight(1f))
-            Button(
-                onClick = { if (playback.playing) stopPlayback(context) else onPlay() },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp),
-                enabled = playback.playing || canPlay,
-            ) {
-                Text(if (playback.playing) "Stop" else "Play")
+            Column {
+                Text("Tone: ${toneLabel(tone)}", style = MaterialTheme.typography.titleMedium)
+                Slider(tone.toFloat(), { tone = it.roundToInt() }, valueRange = 0f..100f)
+            }
+            Column {
+                Text("Fade out: ${fadeLabel(fadeSeconds)}", style = MaterialTheme.typography.titleMedium)
+                Slider(
+                    value = fadeSeconds.toFloat(),
+                    onValueChange = { fadeSeconds = (it / 15).roundToInt() * 15 },
+                    valueRange = 0f..UserPrefs.MAX_FADE_SECONDS.toFloat(),
+                )
+            }
+            ScheduleSection(schedule, is24Hour) { schedule = it }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                OutlinedButton(onClick = {
+                    context.getSystemService(StatusBarManager::class.java).requestAddTileService(
+                        ComponentName(context, NoiseTileService::class.java),
+                        context.getString(R.string.app_name),
+                        Icon.createWithResource(context, R.drawable.ic_notification),
+                        context.mainExecutor,
+                    ) {}
+                }) { Text("Add Quick Settings tile") }
             }
             Spacer(Modifier.height(12.dp))
         }
+    }
+}
+
+private fun toneLabel(tone: Int): String = when {
+    tone < 20 -> "Very deep"
+    tone < 45 -> "Deep"
+    tone <= 55 -> "Natural"
+    tone <= 80 -> "Bright"
+    else -> "Very bright"
+}
+
+private fun fadeLabel(seconds: Int): String = when {
+    seconds == 0 -> "Off"
+    seconds < 60 -> "$seconds sec"
+    seconds % 60 == 0 -> "${seconds / 60} min"
+    else -> "${seconds / 60} min ${seconds % 60} sec"
+}
+
+@Composable
+private fun ScheduleSection(schedule: NoiseSchedule, is24Hour: Boolean, onChange: (NoiseSchedule) -> Unit) {
+    val context = LocalContext.current
+    var picking by remember { mutableStateOf<String?>(null) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Play on a schedule", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            Switch(schedule.on, { onChange(schedule.copy(on = it)) })
+        }
+        if (schedule.on) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedButton({ picking = "Start at" }) {
+                    Text("Start " + formatClockTime(context, schedule.start / 60, schedule.start % 60))
+                }
+                OutlinedButton({ picking = "Stop at" }) {
+                    Text("Stop " + formatClockTime(context, schedule.end / 60, schedule.end % 60))
+                }
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                DayOfWeek.entries.forEach { day ->
+                    val chosen = day.value in schedule.days
+                    FilterChip(
+                        selected = chosen,
+                        onClick = {
+                            onChange(schedule.copy(days = if (chosen) schedule.days - day.value else schedule.days + day.value))
+                        },
+                        label = { Text(day.name.take(3).lowercase().replaceFirstChar(Char::uppercase)) },
+                    )
+                }
+            }
+            if (schedule.days.isEmpty()) Text("Pick at least one day.", color = MaterialTheme.colorScheme.error)
+        }
+        Text(
+            "Leave this off if Lamplighter's bedtime starts the noise.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+        )
+    }
+    picking?.let { title ->
+        val start = title == "Start at"
+        val time = if (start) schedule.start else schedule.end
+        TimeDialog(
+            title = title,
+            initialHour = time / 60,
+            initialMinute = time % 60,
+            is24Hour = is24Hour,
+            onDismiss = { picking = null },
+            onConfirm = { hour, minute ->
+                val chosen = hour * 60 + minute
+                onChange(if (start) schedule.copy(start = chosen) else schedule.copy(end = chosen))
+                picking = null
+            },
+        )
     }
 }
 
@@ -337,7 +475,8 @@ private fun UntilPicker(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun UntilTimeDialog(
+private fun TimeDialog(
+    title: String,
     initialHour: Int,
     initialMinute: Int,
     is24Hour: Boolean,
@@ -361,7 +500,7 @@ private fun UntilTimeDialog(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    text = "Stop at",
+                    text = title,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 16.dp),

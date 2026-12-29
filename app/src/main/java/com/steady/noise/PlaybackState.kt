@@ -11,4 +11,11 @@ data class PlaybackSnapshot(
 
 object PlaybackState {
     val snapshot = MutableStateFlow(PlaybackSnapshot())
+
+    /** Read by the audio thread for every buffer, so changes are heard while playing. */
+    @Volatile
+    var tone = UserPrefs.DEFAULT_TONE
+
+    @Volatile
+    var fadeSeconds = UserPrefs.DEFAULT_FADE_SECONDS
 }
